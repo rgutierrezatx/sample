@@ -1,0 +1,453 @@
+// gRPC contract for GDIT.CardCounter.Service.
+// Compiled by GDIT.CardCounter.Service (server side) and by any gRPC client (C#, Java, Python, C++, ...).
+// The service listens for gRPC on its HTTP/2 endpoint (default http://localhost:5001).
+//
+// Authentication: every call must carry an API key in the "x-api-key" metadata header. Keys are issued per
+// integration by a service Administrator (IssueApiKey, or POST /api/auth/keys) and each key has a role. Without a valid key
+// calls fail with UNAUTHENTICATED; with a role that is too low, PERMISSION_DENIED.
+// Roles: Viewer (read, events) < Operator (+ Start, Stop, SetRunMode, SetCardType, ConnectHardware)
+//        < Engineer (+ SendConfiguration, DisconnectHardware, maintenance: SetMaintenanceMode, JogWheel, CalibrateOutputTray, SetVacuum)
+//        < Administrator (+ integration keys).
+//
+// Behavior matches the REST + SignalR API:
+//   * Commands are serialized on the equipment; a conflicting command is rejected with error_code "CardCounterBusy".
+//   * command_id is an idempotency key: resending the same ID returns the original outcome and never re-executes.
+//   * Commands ALWAYS return a CommandResult (check success / execution_status / error_code);
+//     they do not fail the RPC for machine-level errors.
+//   * SubscribeEvents first sends a status snapshot, then every later event in order (by sequence).
+//
+// Field presence: fields marked "optional" may be absent (check has_<field> / hasX() in your language).
+// Message-typed fields (Error, Status, Timestamp) may be unset where their comment says so.
+// Fields without "optional" are always sent; in requests they are required unless the comment says otherwise.
+// Compatibility: fields and enum values are only ever ADDED (with new numbers); none are renumbered or reused.
+syntax = "proto3";
+
+package cardcounter.v1;
+
+option csharp_namespace = "GDIT.CardCounter.Grpc";
+
+import "google/protobuf/timestamp.proto";
+
+service CardCounterService {
+  // Role: Operator.
+  rpc Start (CommandRequest) returns (CommandResult);
+  // Role: Operator. Also the way to recover from CARD_COUNTER_STATE_FAULTED.
+  rpc Stop (CommandRequest) returns (CommandResult);
+  // Role: Engineer. Saves the configuration and reconnects with it (a command: COMMAND_TYPE_SEND_CONFIGURATION).
+  // Send the whole configuration; to change one value, GetConfiguration, change it, send it back. Rejected while
+  // the machine runs (InvalidState) or for invalid values (InvalidConfiguration). Failed with HardwareFault = saved,
+  // but the new connection failed; fix it and send again.
+  rpc SendConfiguration (SendConfigurationRequest) returns (CommandResult);
+  // Role: Operator. Sets the run mode (plain text for now, 1 to 100 characters). Allowed while stopped.
+  rpc SetRunMode (SetRunModeRequest) returns (CommandResult);
+  // Role: Operator. Sets the card type (plain text for now, 1 to 100 characters). Allowed while stopped.
+  rpc SetCardType (SetCardTypeRequest) returns (CommandResult);
+  // Role: Engineer. on = true enters maintenance (from stopped; state CARD_COUNTER_STATE_MAINTENANCE, where Start is
+  // refused and jog, calibrate and vacuum are allowed); on = false returns to stopped. The current mode again does nothing.
+  rpc SetMaintenanceMode (SetMaintenanceModeRequest) returns (CommandResult);
+  // Role: Engineer. In maintenance. Turns the wheel; steps 1 to 10000.
+  rpc JogWheel (JogWheelRequest) returns (CommandResult);
+  // Role: Engineer. In maintenance.
+  rpc CalibrateOutputTray (CommandRequest) returns (CommandResult);
+  // Role: Engineer. In maintenance.
+  rpc SetVacuum (SetVacuumRequest) returns (CommandResult);
+  // Role: Operator. Opens the hardware link now (after the machine was switched on, or after DisconnectHardware). Already
+  // connected = success, nothing done. Failed with HardwareFault = it did not open; the service keeps retrying it
+  // (CONNECTION_STATUS_CONNECTING) and last_error says why.
+  rpc ConnectHardware (CommandRequest) returns (CommandResult);
+  // Role: Engineer. Closes the hardware link and stops reconnecting until ConnectHardware, so another program can use the
+  // COM port. Rejected (InvalidState) while the machine runs. Not remembered: the service connects again at restart.
+  rpc DisconnectHardware (CommandRequest) returns (CommandResult);
+  // Role: Viewer. The saved configuration.
+  rpc GetConfiguration (GetConfigurationRequest) returns (Configuration);
+  // Role: Viewer.
+  rpc GetStatus (GetStatusRequest) returns (Status);
+  // Role: Viewer. Outcome of a previously sent command (fails with NOT_FOUND if unknown).
+  rpc GetCommandResult (GetCommandResultRequest) returns (CommandResult);
+  // Role: Viewer. Server stream: a status snapshot first, then every machine event until the client cancels
+  // or the service stops. If the stream ends or breaks, subscribe again: the new snapshot re-syncs you.
+  rpc SubscribeEvents (SubscribeEventsRequest) returns (stream CardCounterEvent);
+
+  // Role: Engineer. Serial ports present on the service PC (for choosing the controller port).
+  rpc ListSerialPorts (ListSerialPortsRequest) returns (SerialPortList);
+
+  // ---- Integration keys. Role: Administrator. A key is returned only by IssueApiKey; the service keeps its hash.
+  rpc ListApiKeys (ListApiKeysRequest) returns (ApiKeyList);
+  // The same name again replaces the key (the old one stops working). INVALID_ARGUMENT for a bad name or role.
+  rpc IssueApiKey (IssueApiKeyRequest) returns (IssuedApiKey);
+  // NOT_FOUND when there is no issued key with that name.
+  rpc RevokeApiKey (RevokeApiKeyRequest) returns (RevokeApiKeyResponse);
+}
+
+enum CardCounterState {
+  CARD_COUNTER_STATE_UNKNOWN = 0;
+  CARD_COUNTER_STATE_OFFLINE = 1;
+  CARD_COUNTER_STATE_STOPPED = 2;
+  CARD_COUNTER_STATE_STARTING = 3;
+  CARD_COUNTER_STATE_RUNNING = 4;
+  CARD_COUNTER_STATE_STOPPING = 5;
+  CARD_COUNTER_STATE_FAULTED = 6;
+  // An Engineer put the stopped machine into maintenance.
+  CARD_COUNTER_STATE_MAINTENANCE = 7;
+}
+
+enum JogDirection {
+  JOG_DIRECTION_FORWARD = 0;
+  JOG_DIRECTION_REVERSE = 1;
+}
+
+enum ConnectionStatus {
+  CONNECTION_STATUS_DISCONNECTED = 0;
+  CONNECTION_STATUS_CONNECTING = 1;
+  CONNECTION_STATUS_CONNECTED = 2;
+  CONNECTION_STATUS_FAULTED = 3;
+  // Only for a single device: the configuration does not use it (for example no safety controller).
+  CONNECTION_STATUS_NOT_CONFIGURED = 4;
+}
+
+// The devices inside the card counter that the service talks to.
+enum HardwareDevice {
+  HARDWARE_DEVICE_CONTROLLER = 0;
+  HARDWARE_DEVICE_SAFETY_CONTROLLER = 1;
+}
+
+enum ErrorSeverity {
+  ERROR_SEVERITY_WARNING = 0;
+  ERROR_SEVERITY_ERROR = 1;
+  ERROR_SEVERITY_CRITICAL = 2;
+}
+
+enum CommandType {
+  COMMAND_TYPE_START = 0;
+  COMMAND_TYPE_STOP = 1;
+  COMMAND_TYPE_SEND_CONFIGURATION = 2;
+  COMMAND_TYPE_SET_RUN_MODE = 3;
+  COMMAND_TYPE_SET_CARD_TYPE = 4;
+  COMMAND_TYPE_SET_MAINTENANCE_MODE = 5;
+  COMMAND_TYPE_JOG_WHEEL = 6;
+  COMMAND_TYPE_CALIBRATE_OUTPUT_TRAY = 7;
+  COMMAND_TYPE_SET_VACUUM = 8;
+  COMMAND_TYPE_CONNECT_HARDWARE = 9;
+  COMMAND_TYPE_DISCONNECT_HARDWARE = 10;
+}
+
+enum ExecutionStatus {
+  EXECUTION_STATUS_EXECUTING = 0;
+  EXECUTION_STATUS_COMPLETED = 1;
+  // Reached the equipment and failed there; the machine may have changed state.
+  EXECUTION_STATUS_FAILED = 2;
+  // Rejected before reaching the equipment (busy, invalid state, invalid input). It was NOT executed.
+  EXECUTION_STATUS_REJECTED = 3;
+}
+
+message CommandRequest {
+  // GUID. Recommended: send a new one per command and REUSE it when retrying after a timeout, so the command
+  // never runs twice. When absent the service assigns one (returned in CommandResult.command_id).
+  optional string command_id = 1;
+}
+
+message SendConfigurationRequest {
+  // GUID; same rules as CommandRequest.command_id.
+  optional string command_id = 1;
+  // Required. Validated by the service (see Configuration).
+  Configuration configuration = 2;
+}
+
+message SetRunModeRequest {
+  // GUID; same rules as CommandRequest.command_id.
+  optional string command_id = 1;
+  // Required.
+  string run_mode = 2;
+}
+
+message SetCardTypeRequest {
+  // GUID; same rules as CommandRequest.command_id.
+  optional string command_id = 1;
+  // Required.
+  string card_type = 2;
+}
+
+message SetMaintenanceModeRequest {
+  // GUID; same rules as CommandRequest.command_id.
+  optional string command_id = 1;
+  // true = enter maintenance, false = leave it.
+  bool on = 2;
+}
+
+message JogWheelRequest {
+  // GUID; same rules as CommandRequest.command_id.
+  optional string command_id = 1;
+  JogDirection direction = 2;
+  // Required, 1 to 10000.
+  int32 steps = 3;
+}
+
+message SetVacuumRequest {
+  // GUID; same rules as CommandRequest.command_id.
+  optional string command_id = 1;
+  // true = on, false = off.
+  bool on = 2;
+}
+
+message GetConfigurationRequest {}
+
+message GetStatusRequest {}
+
+message GetCommandResultRequest {
+  // Required. GUID of the command.
+  string command_id = 1;
+}
+
+message SubscribeEventsRequest {}
+
+// How the service reaches the card counter. Validated by the service (error_code "InvalidConfiguration").
+message Configuration {
+  // Run the built-in simulator instead of the real card counter; the connections are then ignored.
+  bool simulate = 1;
+  // Controller serial port, e.g. "COM3". Required unless simulate is true.
+  optional string controller_port = 2;
+  // Safety controller host name or IP address; absent when the machine has none.
+  optional string safety_controller_host = 3;
+  // Safety controller TCP port, 1 to 65535 (required with safety_controller_host).
+  int32 safety_controller_port = 4;
+  // Optional: send the status to a central server whenever it changes and every 30 seconds.
+  bool status_forwarding_enabled = 5;
+  // http or https address that accepts a POST of the status report (JSON). Required when forwarding is enabled.
+  optional string status_forwarding_url = 6;
+}
+
+message Error {
+  // Machine-readable code, e.g. "HardwareFault", "ProcessWarning", "CardCounterBusy".
+  string code = 1;
+  string message = 2;
+  ErrorSeverity severity = 3;
+  google.protobuf.Timestamp timestamp_utc = 4;
+  // GUID of the command that caused the error; absent when not caused by a command.
+  optional string command_id = 5;
+}
+
+message Status {
+  CardCounterState state = 1;
+  ConnectionStatus connection_status = 2;
+  // Most recent machine error; unset when there has been none.
+  Error last_error = 3;
+  // GUID of the command currently running on the equipment; absent when idle.
+  optional string active_command_id = 4;
+  // Increases with every change; use it to order statuses and events.
+  int64 sequence = 5;
+  // Changes when the service restarts.
+  string service_instance_id = 6;
+  google.protobuf.Timestamp timestamp_utc = 7;
+  // True when the configuration runs the simulator instead of the real card counter.
+  bool simulated = 8;
+  // Connection to the card counter's controller.
+  ConnectionStatus controller_connection = 9;
+  // Connection to the safety controller; CONNECTION_STATUS_NOT_CONFIGURED when the configuration has none.
+  ConnectionStatus safety_controller_connection = 10;
+  // The run mode an Operator set; absent when none has been set since the hardware link opened.
+  optional string run_mode = 11;
+  // The card type an Operator set; absent when none has been set since the hardware link opened.
+  optional string card_type = 12;
+  // True while the vacuum is on.
+  bool vacuum_on = 13;
+  // Cards counted since the machine last started.
+  int64 cards_counted = 14;
+  // How the last run ended; absent until a run has ended since the service started.
+  RunSummary last_run = 15;
+  // What the machine's controller last reported about itself and its parts. Unset when it hasn't reported since its
+  // link opened, or when the controller's link is no longer connected.
+  ControllerStatus controller_status = 16;
+}
+
+message CommandResult {
+  string command_id = 1;
+  CommandType command_type = 2;
+  bool success = 3;
+  string message = 4;
+  // Machine-readable reason when success is false (e.g. "CardCounterBusy", "InvalidState"); absent on success.
+  optional string error_code = 5;
+  ExecutionStatus execution_status = 6;
+  google.protobuf.Timestamp received_utc = 7;
+  // Unset while execution_status is EXECUTION_STATUS_EXECUTING.
+  google.protobuf.Timestamp completed_utc = 8;
+  // Card counter status right after the command finished.
+  Status status = 9;
+}
+
+message StateChanged {
+  CardCounterState previous_state = 1;
+  CardCounterState current_state = 2;
+}
+
+message ConnectionChanged {
+  ConnectionStatus previous_status = 1;
+  ConnectionStatus current_status = 2;
+}
+
+// The connection to one device changed. Losing a device while the link is up also faults the link (connection_changed).
+message DeviceConnectionChanged {
+  HardwareDevice device = 1;
+  ConnectionStatus previous_status = 2;
+  ConnectionStatus current_status = 3;
+}
+
+// An Engineer sent a new configuration.
+message ConfigurationChanged {
+  Configuration configuration = 1;
+}
+
+// The run mode, card type or vacuum changed (also when they are cleared because the hardware link reopened).
+// Carries all three current values.
+message MachineSettingsChanged {
+  optional string run_mode = 1;
+  optional string card_type = 2;
+  bool vacuum_on = 3;
+}
+
+// One card as the machine reported it. Fields the machine did not read are empty.
+message CardRecord {
+  // Serial number (Code 39 barcode).
+  string serial_number = 1;
+  // Other barcode data on the card.
+  string barcode = 2;
+  // RFID EPC and TID, as hex.
+  string epc = 3;
+  string tid = 4;
+  // False when the card failed its scan (it is still counted).
+  bool passed = 5;
+  google.protobuf.Timestamp timestamp_utc = 6;
+}
+
+// The machine counted a card.
+message CardCounted {
+  CardRecord card = 1;
+  // Cards counted since the machine last started, including this one.
+  int64 cards_counted = 2;
+}
+
+// Why the machine ended a run early (same numbers as CardCounterStopReason).
+enum StopReason {
+  STOP_REASON_REJECT_LIMIT_REACHED = 0;
+  STOP_REASON_PICK_FAILURE_LIMIT_REACHED = 1;
+  // Stopped on request (Stop, or leaving maintenance).
+  STOP_REASON_APP_STOP = 2;
+  STOP_REASON_ERROR_CONDITION = 3;
+}
+
+// What the machine reported when a run ended.
+message RunSummary {
+  // True when the run finished; false when it stopped early (see stop_reason).
+  bool completed = 1;
+  optional StopReason stop_reason = 2;
+  // Pick failures for arms 1 to 4.
+  repeated int32 arm_pick_fails = 3;
+  int32 rejected_cards = 4;
+  int64 wheel_run_time_seconds = 5;
+  // Cards the service counted during the run.
+  int64 cards_counted = 6;
+  google.protobuf.Timestamp ended_utc = 7;
+}
+
+// The machine ended a run: finished, stopped on its own, or confirmed a Stop. The state change follows separately.
+message RunEnded {
+  RunSummary summary = 1;
+}
+
+// The state of one part of the machine, as its controller reports it (same numbers as CardCounterSubsystemStatus).
+enum SubsystemStatus {
+  // Off, stalled or not responding.
+  SUBSYSTEM_STATUS_OFF = 0;
+  SUBSYSTEM_STATUS_STAND_BY = 1;
+  SUBSYSTEM_STATUS_CONNECT = 2;
+  SUBSYSTEM_STATUS_RUN = 3;
+  SUBSYSTEM_STATUS_CONFIGURE = 4;
+  SUBSYSTEM_STATUS_ERROR = 5;
+}
+
+// The machine's controller's answer to a status request. A part is unset when the controller sent a code that isn't
+// a known SubsystemStatus.
+message ControllerStatus {
+  optional SubsystemStatus main = 1;
+  optional SubsystemStatus barcode = 2;
+  optional SubsystemStatus rfid = 3;
+  optional SubsystemStatus output_tray = 4;
+  // When the controller reported these values. A repeat of the same values doesn't change it.
+  google.protobuf.Timestamp reported_utc = 5;
+}
+
+// The machine's controller reported a different status from before. When the controller's link goes away the status
+// is cleared without an event of its own: the device_connection_changed for the controller says so.
+message ControllerStatusChanged {
+  ControllerStatus status = 1;
+}
+
+message CardCounterEvent {
+  int64 sequence = 1;
+  string service_instance_id = 2;
+  google.protobuf.Timestamp timestamp_utc = 3;
+  // Exactly one of these is set.
+  oneof payload {
+    // Always the first message of a subscription.
+    Status snapshot = 10;
+    StateChanged state_changed = 11;
+    ConnectionChanged connection_changed = 12;
+    Error error_occurred = 13;
+    DeviceConnectionChanged device_connection_changed = 14;
+    ConfigurationChanged configuration_changed = 15;
+    MachineSettingsChanged machine_settings_changed = 16;
+    CardCounted card_counted = 17;
+    RunEnded run_ended = 18;
+    ControllerStatusChanged controller_status_changed = 19;
+  }
+}
+
+message ListSerialPortsRequest {}
+
+message SerialPortList {
+  repeated string ports = 1;
+}
+
+enum Role {
+  ROLE_NONE = 0;
+  ROLE_VIEWER = 1;
+  ROLE_OPERATOR = 2;
+  ROLE_ENGINEER = 3;
+  ROLE_ADMINISTRATOR = 4;
+}
+
+message ListApiKeysRequest {}
+
+message ApiKeyInfo {
+  string name = 1;
+  Role role = 2;
+  // Unset for keys from the settings file (development).
+  google.protobuf.Timestamp created_utc = 3;
+  // True for keys from the settings file; they cannot be revoked through the API.
+  bool from_settings = 4;
+}
+
+message ApiKeyList {
+  repeated ApiKeyInfo keys = 1;
+}
+
+message IssueApiKeyRequest {
+  // Required. 1 to 60 characters.
+  string name = 1;
+  // Required (not ROLE_NONE). The lowest role the integration needs.
+  Role role = 2;
+}
+
+message IssuedApiKey {
+  string name = 1;
+  Role role = 2;
+  // Send in the x-api-key header. Shown only here: hand it over securely.
+  string key = 3;
+  google.protobuf.Timestamp created_utc = 4;
+}
+
+message RevokeApiKeyRequest {
+  // Required.
+  string name = 1;
+}
+
+message RevokeApiKeyResponse {}
